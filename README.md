@@ -4,12 +4,13 @@ Automated stock and ETF scanner with deterministic trade scoring, optional AI re
 
 ## Architecture
 
-The project has four main layers:
+The project has five main layers:
 
 1. Deterministic scanner and trading engine
-2. Optional OpenAI/LangChain advisor
-3. Local RAG over docs and generated outputs
-4. Scheduler and storage layer
+2. Historical backtesting and parameter optimization
+3. Optional OpenAI/LangChain advisor
+4. Local RAG over docs and generated outputs
+5. Scheduler and storage layer
 
 High-level flow:
 
@@ -17,12 +18,15 @@ High-level flow:
 Yahoo Finance market data/news
   -> deterministic scoring engine
   -> top candidates, trade levels, sizing, alerts, paper portfolio
+  -> historical backtests for strategy research
   -> optional OpenAI advisor review
   -> markdown/csv/json outputs under data/
   -> optional local FAISS/Ollama RAG for Q&A over outputs
 ```
 
 The deterministic engine is the source of trade decisions. It collects prices, fundamentals, news headlines, market regime, category trends, technical signals, earnings catalysts, and portfolio state. Python computes scores, actions, entry/target/stop levels, risk/reward, sizing, alerts, and paper-trading updates.
+
+The backtesting layer runs historical strategy research over configurable symbol sets and periods. It grid-searches SMA, RSI, and stop-loss parameters on a training split, validates the chosen parameters out-of-sample, and ranks results by return, drawdown, Sharpe ratio, win rate, and exposure. It writes CSV/JSON/Markdown reports under `data/backtests/` and can optionally ask local Ollama for next-test suggestions after the deterministic backtest is complete.
 
 The OpenAI/LangChain layer is advisory. It reviews the structured top-pick payload and writes AI fields such as confidence, risk level, reason, and improvement notes. In the default `advisory` mode, it does not change trade actions. Cost controls live in `config/agent_config.json` under `ai`.
 
@@ -47,6 +51,7 @@ data/daily/YYYYMMDD/    primary run outputs and logs
 data/today              symlink/junction to current day
 data/portfolio/         persistent paper-trading state
 data/model/             adaptive scoring state
+data/backtests/         historical backtest reports
 data/rag/faiss/         local FAISS vector index
 ```
 
@@ -58,16 +63,20 @@ data/rag/faiss/         local FAISS vector index
 - Runs fundamental, technical, and news sentiment analysis.
 - Adds quarterly earnings catalyst scoring (up to about 30 days pre-earnings) and checks whether the current price setup is favorable.
 - Detects broad market trend (bullish, bearish, neutral) and adapts recommendations.
-- Produces top 10 picks every run.
+- Produces up to 10 actionable stock picks per run, grouped by earnings, intraday day-trading, and short-term setups.
+- Runs historical backtests with train/test validation and parameter grid search over SMA/RSI/stop-loss strategy variants.
 - Stores timestamped outputs for historical analysis.
 - Runs in background via macOS launchd, macOS/Linux cron, or Windows Task Scheduler during market hours only on weekdays.
 - Self-adjusts model weights and thresholds after each run based on prior pick correctness.
 - Applies run-to-run feedback learning so the next run uses updated logic immediately.
 - Tracks US market session status and next open/close times.
 - Uses regular-session close pricing as the reference when the market is closed.
-- Tracks paper-trading performance from fixed `capital_balance` `$10,000` while carrying the current `paper_balance` into the next run.
+- Tracks paper-trading performance from fixed `capital_balance` `$5,000` by default while carrying the current `paper_balance` into the next run. Set `trading.paper_initial_capital` and `trading.real_trading_capital` in `config/agent_config.json` to override the stock-option agent baseline. For the separate stock-recommendation paper portfolio, set `STOCK_RECOMMENDATION_INITIAL_PAPER_BALANCE`.
 - Generates a post-close daily evaluation report with every recommended trade from each 5-minute run, P/L, paper budget balance, and next-day improvements.
-- Uses conservative filtering by default and prefers stocks-first behavior with `NO_OPTION`.
+- Can use local Ollama to summarize backtest weaknesses and propose the next deterministic test grid.
+- Uses conservative filtering by default and generates stock recommendations for day trades and qualified pre-earnings setups. Option instructions are omitted from recommendation reports.
+- Separates stock picks into three horizons: upcoming earnings (2–30 days), day trading (recent 5-minute bars), and short-term (daily trend and fundamentals when neither of the first two classifications applies).
+- Combines company fundamentals, daily technicals, recent news sentiment, earnings calendar data, broad market regime, and sector trends in the deterministic stock score.
 
 ## Setup
 
@@ -247,7 +256,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_agent.ps1 -EnableAfterHou
 ## Trading mode
 
 - Config file: `config/agent_config.json` -> `trading.stock_only`
-- Current default: `stock_only = true` (options disabled)
+- Current default: `stock_only = true` (stock recommendations only)
 - Full deployment mode:
   - `trading.full_budget_deploy = true`
   - `trading.full_deploy_target_pct = 1.0`
@@ -349,7 +358,7 @@ First scope:
 - Universe: `SPY`, `QQQ`, `DIA`, `IWM`, `VTI`, `AAPL`, `MSFT`, `NVDA`, `AMZN`, `GOOGL`
 - Actions: `buy`, `sell`, `hold`
 - No shorting yet
-- Paper balance: `$10,000`
+- Paper balance: `$5,000` by default
 - Risk per trade: max `1%`
 - Max trades/day: `3`
 - Storage: SQLite at `stock_recommendation/data/paper_trades.db`
@@ -382,6 +391,44 @@ Ask the primary `stock_recommendation` LLM agent directly:
 ```bash
 python -m stock_recommendation.main --ask-agent "Run the workflow and summarize the top risks"
 ```
+
+## Historical Backtesting
+
+Run deterministic historical strategy research without an LLM:
+
+```bash
+python -m stock_recommendation.backtest_optimizer --symbols SPY QQQ AAPL MSFT NVDA --period 5y --train-pct 0.7
+```
+
+The backtester downloads daily history from Yahoo Finance, tests a parameter grid over:
+- short SMA window
+- long SMA window
+- RSI entry band
+- optional stop-loss percentage
+
+It optimizes parameters on the training split, evaluates the best training parameters on the out-of-sample test split, and reports both train and test metrics. Signals execute at the next daily close; configurable fee and slippage assumptions are charged on each side (`--fee-bps` and `--slippage-bps`, default 5 bps each). Stops are evaluated at daily closes, so a gap through the stop is charged at the observed close. Results are ranked by annual return, drawdown, Sharpe ratio, win rate, and exposure. Outputs are written to:
+
+```text
+data/backtests/<timestamp>/results.csv
+data/backtests/<timestamp>/summary.json
+data/backtests/<timestamp>/report.md
+data/backtests/latest/backtest_results.csv
+data/backtests/latest/backtest_summary.json
+data/backtests/latest/backtest_report.md
+```
+
+Run the same deterministic backtest and ask local Ollama for optimization suggestions:
+
+```bash
+python -m stock_recommendation.backtest_optimizer \
+  --symbols SPY QQQ AAPL MSFT NVDA \
+  --period 5y \
+  --train-pct 0.7 \
+  --llm-optimize \
+  --ollama-model llama3.2
+```
+
+The LLM optimizer is local-only through Ollama. It does not call OpenAI. It reviews the completed grid-search summary and proposes next tests; it does not rewrite live trading rules automatically.
 
 ## Local RAG With FAISS
 
@@ -556,7 +603,7 @@ Most useful files after the scheduler runs:
 
 ## Portfolio Strategy (Low Risk)
 
-- Capital balance: `$10,000` fixed benchmark
+- Capital balance: `$5,000` default fixed benchmark
 - Paper balance: mark-to-market equity updated every run from paper trades and open-position repricing
 - Risk per trade: `0.75%` of equity
 - Max stock allocation per position: `12%`
@@ -582,7 +629,7 @@ Most useful files after the scheduler runs:
 - The paper budget is a persistent paper-trading account.
 - Each run starts from `data/portfolio/state.json`, marks existing paper positions to the latest available price, closes positions when stop/target/max-hold/opposite-advice rules trigger, then opens new paper positions only with remaining cash and exposure headroom.
 - The fixed benchmark capital is only a reporting baseline; purchases and sells use the carried-forward paper cash and open-position value from prior runs and prior days.
-- `Initial benchmark capital`: fixed reporting baseline, normally `$10,000`
+- `Initial benchmark capital`: fixed reporting baseline, `$5,000` by default
 - `Run start budget`: paper equity at the start of the current run
 - `Current equity`: cash plus marked value of open paper positions
 - `Cash on hand`: undeployed cash available before new recommendations

@@ -20,6 +20,8 @@ dependencies = [
 stock-recommendation = "stock_recommendation.main:main"
 stock-option-agent = "stock_option_agent.agent:main"
 stock-rag = "stock_recommendation.rag:main"
+stock-backtest = "stock_recommendation.backtest_optimizer:main"
+stock-long-term = "stock_recommendation.long_term:main"
 
 [build-system]
 requires = ["setuptools>=68"]

@@ -1,8 +1,8 @@
 # Agent.md
 
 ## Objective
-Run a Yahoo Finance driven scanner every 5 minutes, analyze the top 50 symbols, and output top 10 opportunity picks for stocks/options with buy/sell direction and trade levels.
-Track paper portfolio growth or decline from fixed `capital_balance` `$10,000` while `paper_balance` carries forward and updates on every run.
+Run a Yahoo Finance driven scanner every 5 minutes, analyze the top 50 symbols, and return up to 10 actionable stock picks across earnings, day-trading, and short-term strategies, with buy/short direction and trade levels.
+Track paper portfolio growth or decline from fixed `capital_balance` `$5,000` by default while `paper_balance` carries forward and updates on every run. Runtime config can override this baseline.
 
 ## Run Format
 - Universe source: Yahoo predefined screeners `day_gainers` and `day_losers`, top 50 symbols (default 60/40 mix).
@@ -16,13 +16,11 @@ Track paper portfolio growth or decline from fixed `capital_balance` `$10,000` w
   6. Earnings catalyst score
 - Recommendation fields:
   - `action_stock`: `BUY_STOCK`, `SELL_SHORT`, `HOLD`
-  - `action_option`: `BUY_CALL`, `BUY_PUT`, `NO_OPTION`
   - `execution_timing`: `NOW`, `NEXT_MARKET_OPEN`
   - `entry_price`, `target_price`, `stop_price`, `risk_reward`
-  - `stock_qty`, `stock_notional_usd`, `option_contracts`, `option_premium_est_usd`
+  - `stock_qty`, `stock_notional_usd`
   - `upcoming_earnings_days`, `earnings_event_score`
-  - `strategy_bucket`: `DAILY_TRADING` or `EARNINGS_SWING`
-  - `option_symbol_hint`, `option_expiry`, `option_strike`
+  - `strategy_bucket`: `EARNINGS_BASED`, `DAY_TRADING`, or `SHORT_TERM`
 
 ## Storage Contract
 - Daily root:
@@ -97,7 +95,7 @@ Track paper portfolio growth or decline from fixed `capital_balance` `$10,000` w
 - This is a systematic ranking engine, not guaranteed profit.
 - Always review liquidity, spreads, and risk limits before placing live orders.
 - Conservative profile is enabled by default and prefers established mid-cap and large-cap companies.
-- Conservative profile uses stocks-first behavior and defaults to `NO_OPTION`.
+- Recommendation reports focus on stocks and omit option instructions.
 - Unified runtime config is stored in `config/agent_config.json`.
 - `trading.real_trading_capital` is fixed capital used for quantity recommendations.
 - `trading.paper_initial_capital` is the fixed initial benchmark for paper-budget reporting and first-run state only.
