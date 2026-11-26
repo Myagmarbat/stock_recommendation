@@ -28,7 +28,7 @@ def recommend_trade(symbol: str) -> Recommendation:
     data = get_market_data(symbol)
     technical = calculate_technical_indicators(data.history)
     fundamental = calculate_fundamentals(data.info)
-    news = get_news_summary(data.news)
+    news = get_news_summary(data.news, data.reviews)
     backtest = backtest_strategy(data.history)
 
     stability = 0.25 if symbol in {"SPY", "QQQ", "DIA", "IWM", "VTI"} else 0.10
@@ -78,6 +78,7 @@ def ask_openai_for_analysis(recommendations: list[Recommendation]) -> dict:
             "price": r.price,
             "reason": r.reason,
             "risks": r.risks,
+            "news_and_reviews": r.metrics.get("news", {}),
         }
         for r in recommendations
     ]

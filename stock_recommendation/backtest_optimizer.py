@@ -50,7 +50,11 @@ def rsi_series(close: pd.Series, period: int = 14) -> pd.Series:
     gain = delta.clip(lower=0).rolling(period).mean()
     loss = (-delta.clip(upper=0)).rolling(period).mean()
     rs = gain / loss.replace(0, pd.NA)
-    return (100 - (100 / (1 + rs))).fillna(50.0)
+    rsi = 100 - (100 / (1 + rs))
+    # A one-way rally has RSI 100, while a flat series has neutral RSI 50.
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
+    rsi = rsi.mask((gain == 0) & (loss > 0), 0.0)
+    return rsi.fillna(50.0)
 
 
 def fetch_history(symbol: str, period: str) -> pd.DataFrame:

@@ -2,7 +2,7 @@
 
 ## Objective
 Run a Yahoo Finance driven scanner every 5 minutes, analyze the top 50 symbols, and return up to 10 actionable stock picks across earnings, day-trading, and short-term strategies, with buy/short direction and trade levels.
-Track paper portfolio growth or decline from fixed `capital_balance` `$5,000` by default while `paper_balance` carries forward and updates on every run. Runtime config can override this baseline.
+Track paper portfolio growth or decline from fixed `capital_balance` `$10,000` by default while `paper_balance` carries forward and updates on every run. Runtime config can override this baseline.
 
 ## Run Format
 - Universe source: Yahoo predefined screeners `day_gainers` and `day_losers`, top 50 symbols (default 60/40 mix).

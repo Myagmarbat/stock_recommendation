@@ -15,7 +15,7 @@ The project has five main layers:
 High-level flow:
 
 ```text
-Yahoo Finance market data/news
+Yahoo Finance market data/news + recent Google News coverage
   -> deterministic scoring engine
   -> top candidates, trade levels, sizing, alerts, paper portfolio
   -> historical backtests for strategy research
@@ -24,7 +24,7 @@ Yahoo Finance market data/news
   -> optional local FAISS/Ollama RAG for Q&A over outputs
 ```
 
-The deterministic engine is the source of trade decisions. It collects prices, fundamentals, news headlines, market regime, category trends, technical signals, earnings catalysts, and portfolio state. Python computes scores, actions, entry/target/stop levels, risk/reward, sizing, alerts, and paper-trading updates.
+The deterministic engine is the source of trade decisions. It collects prices, fundamentals, web news and review-related coverage, market regime, category trends, technical signals, earnings catalysts, and portfolio state. Python computes scores, actions, entry/target/stop levels, risk/reward, sizing, alerts, and paper-trading updates.
 
 The backtesting layer runs historical strategy research over configurable symbol sets and periods. It grid-searches SMA, RSI, and stop-loss parameters on a training split, validates the chosen parameters out-of-sample, and ranks results by return, drawdown, Sharpe ratio, win rate, and exposure. It writes CSV/JSON/Markdown reports under `data/backtests/` and can optionally ask local Ollama for next-test suggestions after the deterministic backtest is complete.
 
@@ -63,7 +63,8 @@ data/rag/faiss/         local FAISS vector index
 - Runs fundamental, technical, and news sentiment analysis.
 - Adds quarterly earnings catalyst scoring (up to about 30 days pre-earnings) and checks whether the current price setup is favorable.
 - Detects broad market trend (bullish, bearish, neutral) and adapts recommendations.
-- Produces up to 10 actionable stock picks per run, grouped by earnings, intraday day-trading, and short-term setups.
+- Produces up to 10 actionable stock picks per run, ranked by fundamentals, technicals, news, and company-category trend, with day-trading and short-term swing views.
+- Screens stocks and ETFs for long-term holding suitability using multi-year return, volatility, drawdown, trend, liquidity, and company or fund quality metrics.
 - Runs historical backtests with train/test validation and parameter grid search over SMA/RSI/stop-loss strategy variants.
 - Stores timestamped outputs for historical analysis.
 - Runs in background via macOS launchd, macOS/Linux cron, or Windows Task Scheduler during market hours only on weekdays.
@@ -71,11 +72,11 @@ data/rag/faiss/         local FAISS vector index
 - Applies run-to-run feedback learning so the next run uses updated logic immediately.
 - Tracks US market session status and next open/close times.
 - Uses regular-session close pricing as the reference when the market is closed.
-- Tracks paper-trading performance from fixed `capital_balance` `$5,000` by default while carrying the current `paper_balance` into the next run. Set `trading.paper_initial_capital` and `trading.real_trading_capital` in `config/agent_config.json` to override the stock-option agent baseline. For the separate stock-recommendation paper portfolio, set `STOCK_RECOMMENDATION_INITIAL_PAPER_BALANCE`.
+- Tracks paper-trading performance from fixed `capital_balance` `$10,000` by default while carrying the current `paper_balance` into the next run. Set `trading.paper_initial_capital` and `trading.real_trading_capital` in `config/agent_config.json` to override the stock-option agent baseline. The separate stock-recommendation paper portfolio also starts at `$10,000`; set `STOCK_RECOMMENDATION_INITIAL_PAPER_BALANCE` to override it.
 - Generates a post-close daily evaluation report with every recommended trade from each 5-minute run, P/L, paper budget balance, and next-day improvements.
 - Can use local Ollama to summarize backtest weaknesses and propose the next deterministic test grid.
-- Uses conservative filtering by default and generates stock recommendations for day trades and qualified pre-earnings setups. Option instructions are omitted from recommendation reports.
-- Separates stock picks into three horizons: upcoming earnings (2–30 days), day trading (recent 5-minute bars), and short-term (daily trend and fundamentals when neither of the first two classifications applies).
+- Uses conservative filtering by default and generates day-trading recommendations from the combined company and market score. Short-term picks use daily-bar price action with a 1 ATR target intended for a 1–3 session swing. Qualified pre-earnings setups are also identified.
+- The company-category score uses sector or industry trend proxies and contributes directly to stock ranking. Intraday 5-minute momentum is supplemental information and does not gate day-trading recommendations.
 - Combines company fundamentals, daily technicals, recent news sentiment, earnings calendar data, broad market regime, and sector trends in the deterministic stock score.
 
 ## Setup
@@ -143,6 +144,11 @@ pip install -r requirements.txt
 
 ## Run once
 
+One scanner run generates a single Markdown report containing long-term,
+earnings-based, day-trading, and short-term recommendations. Find the current
+report at `data/today/latest/top10.md`; each timestamped run also saves a copy
+under `data/today/runs/<timestamp>/top10.md`.
+
 macOS:
 
 ```bash
@@ -168,6 +174,9 @@ Daily partition example on Windows:
 $dayKey = Get-Date -Format "yyyyMMdd"
 python .\stock_option_agent\agent.py --base-dir ".\data\daily\$dayKey" --universe-count 50 --config .\config\agent_config.json
 ```
+
+The scanner generates the combined report during the same run. No additional
+long-term command is needed for manual or scheduled scans.
 
 ## Run one symbol summary
 
@@ -358,10 +367,16 @@ First scope:
 - Universe: `SPY`, `QQQ`, `DIA`, `IWM`, `VTI`, `AAPL`, `MSFT`, `NVDA`, `AMZN`, `GOOGL`
 - Actions: `buy`, `sell`, `hold`
 - No shorting yet
-- Paper balance: `$5,000` by default
+- Paper balance: `$10,000` by default
 - Risk per trade: max `1%`
 - Max trades/day: `3`
 - Storage: SQLite at `stock_recommendation/data/paper_trades.db`
+
+Company news and review coverage:
+- Combines Yahoo Finance headlines with Google News RSS results matching the company name and ticker from the last 30 days.
+- Runs a separate search for customer or product review coverage. The fetched results are news articles about reviews, not direct ratings or reviews from Trustpilot, Google, or other review platforms.
+- Scores headline sentiment with a small keyword lexicon. Available news contributes 75% and review coverage 25%; when one source is missing, the other source is used on its own.
+- Includes headline, source, publication date, and URL in the recommendation metrics and optional OpenAI review payload. RSS fetching uses a six-second timeout and gracefully falls back to available Yahoo Finance data if unavailable.
 
 Run:
 
@@ -534,7 +549,8 @@ Generated FAISS files live under `data/`, which is gitignored.
 - Full snapshot per run: `data/today/runs/<timestamp>/...`
 - Current recommendation: `data/today/latest/top10.csv` and `data/today/latest/top10.md`
 - On-demand single-symbol summary: `data/today/latest/symbol_summary_<SYMBOL>.md`
-- `top10.md` includes `Daily Trading Section` and `Earnings Swing Section`
+- `top10.md` contains the long-term, earnings-based, day-trading, and short-term recommendations in one report
+- The report's main table shows the top 10 overall picks; its four strategy sections list every qualified stock from the scanned universe
 - `top10.md` also includes a `Paper Budget` section that explains:
   - fixed initial benchmark capital
   - current mark-to-market paper equity
@@ -603,7 +619,7 @@ Most useful files after the scheduler runs:
 
 ## Portfolio Strategy (Low Risk)
 
-- Capital balance: `$5,000` default fixed benchmark
+- Capital balance: `$10,000` default fixed benchmark
 - Paper balance: mark-to-market equity updated every run from paper trades and open-position repricing
 - Risk per trade: `0.75%` of equity
 - Max stock allocation per position: `12%`
@@ -629,7 +645,7 @@ Most useful files after the scheduler runs:
 - The paper budget is a persistent paper-trading account.
 - Each run starts from `data/portfolio/state.json`, marks existing paper positions to the latest available price, closes positions when stop/target/max-hold/opposite-advice rules trigger, then opens new paper positions only with remaining cash and exposure headroom.
 - The fixed benchmark capital is only a reporting baseline; purchases and sells use the carried-forward paper cash and open-position value from prior runs and prior days.
-- `Initial benchmark capital`: fixed reporting baseline, `$5,000` by default
+- `Initial benchmark capital`: fixed reporting baseline, `$10,000` by default
 - `Run start budget`: paper equity at the start of the current run
 - `Current equity`: cash plus marked value of open paper positions
 - `Cash on hand`: undeployed cash available before new recommendations

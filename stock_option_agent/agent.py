@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import sys
 import time
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta, time as dt_time
@@ -15,6 +16,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 import shutil
+import shlex
 from urllib.parse import quote_plus
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -22,6 +24,36 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import yfinance as yf
+
+
+def load_project_env() -> None:
+    """Load the project .env for direct Python runs, without overriding exports."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, separator, value = line.partition("=")
+        name = name.strip()
+        if not separator or not name or name in os.environ:
+            continue
+        value = value.strip()
+        if value[:1] in ("'", '\"'):
+            try:
+                parsed = shlex.split(value, comments=False, posix=True)
+                value = parsed[0] if parsed else ""
+            except ValueError:
+                continue
+        else:
+            value = value.split(" #", 1)[0].strip()
+        os.environ[name] = value
+
+
+load_project_env()
 
 YAHOO_SCREENER_URL = "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved"
 YAHOO_SCREENER_URL_ALT = "https://query2.finance.yahoo.com/v1/finance/screener/predefined/saved"
@@ -37,8 +69,8 @@ US_MARKET_CLOSE = dt_time(16, 0)
 MIN_LEARNING_AGE_MINUTES = 10
 MIN_RETURN_FOR_LABEL = 0.002
 DEFAULT_ENABLE_AFTER_HOURS = False
-INITIAL_CAPITAL = 5000.0
-REAL_TRADING_CAPITAL = 5000.0
+INITIAL_CAPITAL = 10000.0
+REAL_TRADING_CAPITAL = 10000.0
 RISK_PER_TRADE = 0.0075
 MAX_STOCK_ALLOC_PCT = 0.12
 MAX_OPTION_ALLOC_PCT = 0.01
@@ -289,16 +321,19 @@ ETF_SYMBOLS = {"SPY", "QQQ", "IWM", "DIA", "XLK", "XLF", "XLE", "XLI", "XBI", "S
 DEFAULT_TRADING_CONFIG = {
     "stock_only": True,
     "allow_shorting": True,
-    "real_trading_capital": 5000.0,
-    "paper_initial_capital": 5000.0,
+    "real_trading_capital": 10000.0,
+    "paper_initial_capital": 10000.0,
     "include_downtrend_symbols": True,
     "downtrend_symbol_ratio": 0.4,
     "full_budget_deploy": False,
     "full_deploy_target_pct": 1.0,
     "max_category_exposure_pct": 0.35,
-    "day_trade_min_technical_score": 0.25,
-    "day_trade_min_intraday_score": 0.60,
-    "day_trade_min_total_score": 0.20,
+    "swing_min_technical_score": 0.25,
+    "swing_min_price_setup_score": 0.50,
+    "swing_min_total_score": 0.20,
+    "short_term_min_technical_score": 0.15,
+    "short_term_min_price_setup_score": 0.40,
+    "short_term_min_total_score": 0.10,
 }
 
 DEFAULT_AGENT_CONFIG = {
@@ -318,6 +353,7 @@ class AnalysisRow:
     market_regime: str
     fundamental_score: float
     technical_score: float
+    price_setup_score: float
     news_score: float
     upcoming_earnings_days: int
     earnings_event_score: float
@@ -1103,7 +1139,6 @@ def apply_stock_setup_overrides(
     earnings_score: float,
     outlook_score: float,
     price_score: float,
-    day_trade_score: float,
 ) -> str:
     if action != "HOLD":
         return action
@@ -1113,18 +1148,30 @@ def apply_stock_setup_overrides(
         )
         if earnings_ok and outlook_score >= 0.45 and price_score >= 0.45:
             return "BUY_STOCK"
-    min_tech = safe_float(TRADING_CONFIG.get("day_trade_min_technical_score"), 0.25)
-    min_intraday = safe_float(TRADING_CONFIG.get("day_trade_min_intraday_score"), 0.60)
-    min_total = safe_float(TRADING_CONFIG.get("day_trade_min_total_score"), 0.20)
-    if regime in {"bullish", "neutral"} and technical >= min_tech and day_trade_score >= min_intraday and total >= min_total:
+    min_tech = safe_float(TRADING_CONFIG.get("swing_min_technical_score"), 0.25)
+    min_setup = safe_float(TRADING_CONFIG.get("swing_min_price_setup_score"), 0.50)
+    min_total = safe_float(TRADING_CONFIG.get("swing_min_total_score"), 0.20)
+    if regime in {"bullish", "neutral"} and technical >= min_tech and price_score >= min_setup and total >= min_total:
         return "BUY_STOCK"
     if (
         bool(TRADING_CONFIG.get("allow_shorting", True))
         and regime in {"bearish", "neutral"}
         and technical <= -min_tech
-        and day_trade_score > 0.0
-        and day_trade_score <= 1.0 - min_intraday
+        and price_score <= 1.0 - min_setup
         and total <= -min_total
+    ):
+        return "SELL_SHORT"
+    short_tech = safe_float(TRADING_CONFIG.get("short_term_min_technical_score"), 0.15)
+    short_setup = safe_float(TRADING_CONFIG.get("short_term_min_price_setup_score"), 0.40)
+    short_total = safe_float(TRADING_CONFIG.get("short_term_min_total_score"), 0.10)
+    if regime in {"bullish", "neutral"} and technical >= short_tech and price_score >= short_setup and total >= short_total:
+        return "BUY_STOCK"
+    if (
+        bool(TRADING_CONFIG.get("allow_shorting", True))
+        and regime in {"bearish", "neutral"}
+        and technical <= -short_tech
+        and price_score <= 1.0 - short_setup
+        and total <= -short_total
     ):
         return "SELL_SHORT"
     return action
@@ -1193,7 +1240,7 @@ def build_category_context() -> dict[str, float]:
 
 
 def category_trend_score(info: dict[str, Any], category_ctx: dict[str, float]) -> float:
-    sector = str(info.get("sector", "")).strip()
+    sector = str(info.get("sector") or info.get("industry") or info.get("category") or "").strip()
     sector_ret = safe_float(category_ctx.get(sector), 0.0)
     world_ret = safe_float(category_ctx.get("world"), 0.0)
     oil_ret = safe_float(category_ctx.get("oil"), 0.0)
@@ -1603,12 +1650,14 @@ def trade_levels(hist: pd.DataFrame, price: float, action_stock: str) -> tuple[f
 
     if action_stock == "BUY_STOCK":
         entry = price * 0.997
-        stop = entry - 1.2 * atr
-        target = entry + 2.0 * atr
+        # Keep the trade target within a plausible 1–3 session move. The former
+        # 2 ATR target was often too far away for these short-term picks.
+        stop = entry - 1.0 * atr
+        target = entry + 1.0 * atr
     else:
         entry = price * 1.003
-        stop = entry + 1.2 * atr
-        target = entry - 2.0 * atr
+        stop = entry + 1.0 * atr
+        target = entry - 1.0 * atr
 
     risk = abs(entry - stop)
     reward = abs(target - entry)
@@ -1781,7 +1830,7 @@ def analyze_symbol(
         cat_score = category_trend_score(info, category_ctx)
 
         base_total = compute_total_score(fund, tech, news, regime, params)
-        total = base_total + 0.12 * mkt_score + 0.08 * cat_score + 0.10 * earn_score
+        total = base_total + 0.12 * mkt_score + 0.12 * cat_score + 0.10 * earn_score
 
         stock_action, option_action = decide_actions(regime, total, tech, params)
         mcap = safe_float(info.get("marketCap"), 0.0)
@@ -1793,16 +1842,9 @@ def analyze_symbol(
             option_action = "NO_OPTION"
         if gate_ok:
             stock_action = apply_stock_setup_overrides(
-                stock_action, regime, total, tech, earnings_days, earn_score, outlook_score, price_score, day_score
+                stock_action, regime, total, tech, earnings_days, earn_score, outlook_score, price_score
             )
-        min_day_score = safe_float(TRADING_CONFIG.get("day_trade_min_intraday_score"), 0.60)
-        is_earnings_trade = stock_action == "BUY_STOCK" and 2 <= earnings_days <= 30 and earn_score >= 0.55
-        is_day_trade = not is_earnings_trade and (
-            (stock_action == "BUY_STOCK" and day_score >= min_day_score)
-            or (stock_action == "SELL_SHORT" and day_score > 0.0 and day_score <= 1.0 - min_day_score)
-        )
-        trade_hist = intraday_hist if is_day_trade else hist
-        entry_price, target_price, stop_price, rr = trade_levels(trade_hist, price, stock_action)
+        entry_price, target_price, stop_price, rr = trade_levels(hist, price, stock_action)
         option_symbol, option_expiry, option_strike = pick_option_candidate(ticker, option_action, price)
         execution_timing = "NOW" if market_open else "NEXT_MARKET_OPEN"
         predictions = forecast_price_horizons(hist, price, fund, tech, news, total, regime)
@@ -1823,6 +1865,7 @@ def analyze_symbol(
             market_regime=regime,
             fundamental_score=round(fund, 4),
             technical_score=round(tech, 4),
+            price_setup_score=round(price_score, 4),
             news_score=round(news, 4),
             upcoming_earnings_days=earnings_days,
             earnings_event_score=round(earn_score, 4),
@@ -2054,7 +2097,7 @@ def call_openai_json_langchain(system_prompt: str, user_payload: dict[str, Any],
             api_key=api_key,
             timeout=max(5, int(safe_float(AI_CONFIG.get("timeout_seconds"), 30))),
             max_completion_tokens=max(100, int(max_output_tokens)),
-            reasoning_effort="minimal",
+            reasoning_effort="none",
             verbosity="low",
             model_kwargs={"response_format": {"type": "json_object"}},
         )
@@ -3853,7 +3896,7 @@ def save_run(base_dir: Path, rows: list[AnalysisRow], market_ctx: dict[str, Any]
         f"(close date PT: {market_ctx.get('price_reference_close_date_pt', '')})",
         "",
         "Stock picks combine company fundamentals, technical trends, recent news, earnings dates, market regime, and sector trends.",
-        "Day trades use the latest regular-session 5-minute bars; short-term picks use daily bars; earnings picks use the 2-30 day pre-earnings window.",
+        "Day-trade picks use combined fundamental, technical, news, and company-category trend scores. Short-term picks use daily bars for a 1-3 session swing target; earnings picks use the 2-30 day pre-earnings window.",
         "",
         "## Portfolio",
         f"- Start equity this run: `${portfolio_summary.get('start_equity', 0):,.2f}`",
@@ -3899,7 +3942,7 @@ def save_run(base_dir: Path, rows: list[AnalysisRow], market_ctx: dict[str, Any]
         f"- Monthly spend estimate: `${safe_float(ai_summary.get('month_usage', {}).get('estimated_cost_usd'), safe_float(ai_summary.get('budget_spent_usd'), 0.0)):.4f}` / `${safe_float(ai_summary.get('monthly_budget_usd'), safe_float(AI_CONFIG.get('monthly_budget_usd'), 5.0)):.2f}`",
         f"- Summary: {ai_summary.get('summary', '') or 'No AI review applied.'}",
         "",
-        "| Rank | Symbol | Category | Strategy | Price | Score | Shares | E Days | E Score | Day Score | Stock Action | Execution | Entry | Target | Stop | R:R | Why |",
+        "| Rank | Symbol | Category | Strategy | Price | Score | Shares | E Days | E Score | Intraday Context | Stock Action | Execution | Entry | Target | Stop | R:R | Why |",
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---|",
     ]
     for idx, row in top10.reset_index(drop=True).iterrows():
@@ -3948,11 +3991,12 @@ def save_run(base_dir: Path, rows: list[AnalysisRow], market_ctx: dict[str, Any]
         md_lines.extend(["", "## Improvement Actions"])
         for idx, action in enumerate(actions, start=1):
             md_lines.append(f"{idx}. {action}")
-    md_lines.extend(["", "## Earnings Based Stock Picks"])
+    category_picks = all_df[all_df["action_stock"].isin(["BUY_STOCK", "SELL_SHORT"])].copy()
+    category_picks["strategy_bucket"] = category_picks.apply(classify_strategy_bucket, axis=1)
+    md_lines.extend(["", "## Earnings Based Stock Picks (All Qualified Scanned Stocks)"])
     earnings_focus = (
-        top10[top10["strategy_bucket"] == "EARNINGS_BASED"]
+        category_picks[category_picks["strategy_bucket"] == "EARNINGS_BASED"]
         .sort_values(["earnings_event_score", "total_score"], ascending=False)
-        .head(10)
         .reset_index(drop=True)
     )
     if earnings_focus.empty:
@@ -3963,24 +4007,52 @@ def save_run(base_dir: Path, rows: list[AnalysisRow], market_ctx: dict[str, Any]
                 f"{idx+1}. {row['symbol']} | earnings in {int(safe_float(row.get('upcoming_earnings_days'), -1))}d | "
                 f"{row['stock_instruction']} | e_score={safe_float(row.get('earnings_event_score'), 0.0):.2f} | total={safe_float(row.get('total_score'), 0.0):.2f}"
             )
-    md_lines.extend(["", "## Day Trading Stock Picks"])
-    daily_focus = top10[top10["strategy_bucket"] == "DAY_TRADING"].head(10).reset_index(drop=True)
-    if daily_focus.empty:
-        md_lines.append("- No qualified intraday stock setups in this run.")
+    md_lines.extend(["", "## Day Trading Stock Picks (All Qualified Scanned Stocks)"])
+    day_focus = category_picks[category_picks["strategy_bucket"] == "DAY_TRADING"].reset_index(drop=True)
+    if day_focus.empty:
+        md_lines.append("- No actionable composite-score stock picks in this run.")
     else:
-        for idx, row in daily_focus.iterrows():
+        for idx, row in day_focus.iterrows():
             md_lines.append(
-                f"{idx+1}. {row['symbol']} | {row['stock_instruction']} | intraday={safe_float(row.get('day_trade_score'), 0.0):.2f} | score={safe_float(row.get('total_score'), 0.0):.2f}"
+                f"{idx+1}. {row['symbol']} | {row['stock_instruction']} | fundamental={safe_float(row.get('fundamental_score'), 0.0):.2f}, technical={safe_float(row.get('technical_score'), 0.0):.2f}, news={safe_float(row.get('news_score'), 0.0):.2f}, category={safe_float(row.get('category_trend_score'), 0.0):.2f} | target=${safe_float(row.get('target_price'), 0.0):.2f}"
             )
-    md_lines.extend(["", "## Short Term Stock Picks"])
-    short_focus = top10[top10["strategy_bucket"] == "SHORT_TERM"].head(10).reset_index(drop=True)
+    md_lines.extend(["", "## Short Term Stock Picks (All Qualified Scanned Stocks)"])
+    short_focus = category_picks[category_picks["strategy_bucket"] == "SHORT_TERM"].reset_index(drop=True)
     if short_focus.empty:
-        md_lines.append("- No qualified short-term stock setups in this run.")
+        md_lines.append("- No qualified 1–3 day swing setups in this run.")
     else:
         for idx, row in short_focus.iterrows():
             md_lines.append(
-                f"{idx+1}. {row['symbol']} | {row['stock_instruction']} | score={safe_float(row.get('total_score'), 0.0):.2f}"
+                f"{idx+1}. {row['symbol']} | {row['stock_instruction']} | target=${safe_float(row.get('target_price'), 0.0):.2f} (1–3 day ATR target) | score={safe_float(row.get('total_score'), 0.0):.2f}"
             )
+    md_lines.extend(["", "## Long-Term Stock Recommendations"])
+    try:
+        project_root = str(Path(__file__).resolve().parent.parent)
+        if project_root in sys.path:
+            sys.path.remove(project_root)
+        sys.path.insert(0, project_root)
+        from stock_recommendation.long_term import recommend_long_term
+
+        long_term_symbols = list(dict.fromkeys(str(symbol).upper() for symbol in all_df["symbol"].tolist()))
+        long_term_recommendations = [recommend_long_term(symbol) for symbol in long_term_symbols]
+        long_term_recommendations.sort(key=lambda recommendation: recommendation.score, reverse=True)
+        long_term_recommendations = [
+            recommendation for recommendation in long_term_recommendations
+            if recommendation.action in {"buy", "watch"}
+        ]
+        if not long_term_recommendations:
+            md_lines.append("- No long-term recommendations qualified from this run's symbols.")
+        else:
+            for idx, recommendation in enumerate(long_term_recommendations, start=1):
+                fundamental = recommendation.metrics.get("fundamental", {})
+                earnings_note = f" | fundamentals={safe_float(fundamental.get('score'), 0.0):.2f}" if fundamental else ""
+                md_lines.append(
+                    f"{idx}. {recommendation.symbol} | {recommendation.action.upper()} | "
+                    f"score={recommendation.score:.2f} | price=${recommendation.price:.2f} | "
+                    f"{recommendation.reason}{earnings_note}"
+                )
+    except Exception as exc:
+        md_lines.append(f"- Long-term screening unavailable for this run: {exc}")
     (run_dir / "top10.md").write_text("\n".join(md_lines), encoding="utf-8")
 
     append_history(dirs["history"] / "top10_history.csv", ts, top10)
@@ -4268,7 +4340,7 @@ def diversify_ranked_picks(df: pd.DataFrame, limit: int = 10) -> pd.DataFrame:
 
 
 def select_stock_recommendations(df: pd.DataFrame, limit: int = 10) -> pd.DataFrame:
-    """Return actionable stock trades, balancing earnings and day-trade setups."""
+    """Return actionable composite-score, earnings, and short-term swing picks."""
     if df.empty:
         return df.head(0).copy()
     actionable = df[df["action_stock"].isin(["BUY_STOCK", "SELL_SHORT"])].copy()
@@ -4282,7 +4354,7 @@ def select_stock_recommendations(df: pd.DataFrame, limit: int = 10) -> pd.DataFr
         axis=1,
     )
     actionable = actionable.sort_values("edge_score", ascending=False)
-    bucket_limit = max(1, limit // 2)
+    bucket_limit = max(1, (limit + 2) // 3)
     picked = []
     for bucket in ("EARNINGS_BASED", "DAY_TRADING", "SHORT_TERM"):
         candidates = actionable[actionable["strategy_bucket"] == bucket]
@@ -4307,13 +4379,15 @@ def classify_strategy_bucket(row: pd.Series) -> str:
     e_score = safe_float(row.get("earnings_event_score"), 0.0)
     if action == "BUY_STOCK" and 2 <= days <= 30 and e_score >= 0.55:
         return "EARNINGS_BASED"
-    day_score = safe_float(row.get("day_trade_score"), 0.0)
-    min_day_score = safe_float(TRADING_CONFIG.get("day_trade_min_intraday_score"), 0.60)
-    if action == "BUY_STOCK" and day_score >= min_day_score:
-        return "DAY_TRADING"
-    if action == "SELL_SHORT" and day_score > 0.0 and day_score <= 1.0 - min_day_score:
-        return "DAY_TRADING"
-    return "SHORT_TERM"
+    tech = safe_float(row.get("technical_score"), 0.0)
+    setup = safe_float(row.get("price_setup_score"), 0.0)
+    min_tech = safe_float(TRADING_CONFIG.get("short_term_min_technical_score"), 0.15)
+    min_setup = safe_float(TRADING_CONFIG.get("short_term_min_price_setup_score"), 0.40)
+    if (action == "BUY_STOCK" and tech >= min_tech and setup >= min_setup) or (
+        action == "SELL_SHORT" and tech <= -min_tech and setup <= 1.0 - min_setup
+    ):
+        return "SHORT_TERM"
+    return "DAY_TRADING"
 
 
 def render_brief_reason(row: pd.Series) -> str:
@@ -4482,7 +4556,7 @@ def analyze_single_symbol(
         earn_score = earnings_event_score(earnings_days, fund, tech, news, regime, outlook_score, price_score)
         cat_score = category_trend_score(info, category_ctx)
         base_total = compute_total_score(fund, tech, news, regime, params)
-        total = base_total + 0.12 * mkt_score + 0.08 * cat_score + 0.10 * earn_score
+        total = base_total + 0.12 * mkt_score + 0.12 * cat_score + 0.10 * earn_score
         stock_action, option_action = decide_actions(regime, total, tech, params)
 
         mcap = safe_float(info.get("marketCap"), 0.0)
@@ -4494,20 +4568,13 @@ def analyze_single_symbol(
             option_action = "NO_OPTION"
         if gate_ok:
             stock_action = apply_stock_setup_overrides(
-                stock_action, regime, total, tech, earnings_days, earn_score, outlook_score, price_score, day_score
+                stock_action, regime, total, tech, earnings_days, earn_score, outlook_score, price_score
             )
         if not gate_ok:
             stock_action = "HOLD"
             option_action = "NO_OPTION"
 
-        min_day_score = safe_float(TRADING_CONFIG.get("day_trade_min_intraday_score"), 0.60)
-        is_earnings_trade = stock_action == "BUY_STOCK" and 2 <= earnings_days <= 30 and earn_score >= 0.55
-        is_day_trade = not is_earnings_trade and (
-            (stock_action == "BUY_STOCK" and day_score >= min_day_score)
-            or (stock_action == "SELL_SHORT" and day_score > 0.0 and day_score <= 1.0 - min_day_score)
-        )
-        trade_hist = intraday_hist if is_day_trade else hist
-        entry_price, target_price, stop_price, rr = trade_levels(trade_hist, price, stock_action)
+        entry_price, target_price, stop_price, rr = trade_levels(hist, price, stock_action)
         option_symbol, option_expiry, option_strike = pick_option_candidate(ticker, option_action, price)
         execution_timing = "NOW" if market_open else "NEXT_MARKET_OPEN"
         predictions = forecast_price_horizons(hist, price, fund, tech, news, total, regime)
@@ -4530,6 +4597,7 @@ def analyze_single_symbol(
             market_regime=regime,
             fundamental_score=round(fund, 4),
             technical_score=round(tech, 4),
+            price_setup_score=round(price_score, 4),
             news_score=round(news, 4),
             upcoming_earnings_days=earnings_days,
             earnings_event_score=round(earn_score, 4),
@@ -4621,7 +4689,7 @@ def save_symbol_summary(
                 f"- Strategy bucket: `{rec.get('strategy_bucket', 'SHORT_TERM')}`",
                 f"- Stock action: `{rec['action_stock']}`",
                 f"- Earnings catalyst: `{int(safe_float(rec.get('upcoming_earnings_days'), -1))} days; score {safe_float(rec.get('earnings_event_score'), 0.0):.2f}`",
-                f"- Day-trade setup score: `{safe_float(rec.get('day_trade_score'), 0.0):.2f}`",
+                f"- Intraday momentum context (supplemental): `{safe_float(rec.get('day_trade_score'), 0.0):.2f}`",
                 f"- Stock quantity: `{int(safe_float(rec.get('stock_qty'), 0))}`",
                 f"- Execution timing: `{rec['execution_timing']}`",
                 f"- Stock instruction: `{rec['stock_instruction']}`",
@@ -5038,11 +5106,11 @@ def main() -> int:
     sim_cap = safe_float(
         TRADING_CONFIG.get(
             "paper_initial_capital",
-            TRADING_CONFIG.get("simulation_initial_capital", TRADING_CONFIG.get("initial_capital", 5000.0)),
+            TRADING_CONFIG.get("simulation_initial_capital", TRADING_CONFIG.get("initial_capital", 10000.0)),
         ),
-        5000.0,
+        10000.0,
     )
-    real_cap = safe_float(TRADING_CONFIG.get("real_trading_capital", 5000.0), 5000.0)
+    real_cap = safe_float(TRADING_CONFIG.get("real_trading_capital", 10000.0), 10000.0)
     if sim_cap > 0:
         INITIAL_CAPITAL = sim_cap
     if real_cap > 0:
